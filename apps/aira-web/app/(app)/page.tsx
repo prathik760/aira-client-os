@@ -1,248 +1,231 @@
 'use client';
 
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect } from 'react';
+
 import { useRouter, useSearchParams } from 'next/navigation';
-import { motion } from 'framer-motion';
+
+import { motion, AnimatePresence } from 'framer-motion';
+
+import { toast } from 'sonner';
+
 import { ScreenLayout } from '@/components/layout';
+
 import {
   HubHeader,
   CategoryTabs,
   CardStack,
   SuggestionStack,
 } from '@/components/hub';
+
 import type { CardData, MessageCardData } from '@/components/hub';
+
 import {
   useApexTasks,
   useSubmitApexTask,
   useUser,
   useSuggestions,
-  useDeleteSuggestion,
-  type Suggestion,
 } from '@repo/core';
-import { Skeleton } from '@/components/ui/skeleton';
-import { ROUTES } from '@/lib/constants';
 
-function formatRelativeTime(dateString: string): string {
-  const now = Date.now();
-  const date = new Date(dateString).getTime();
-  const diffMs = now - date;
-  const diffMin = Math.floor(diffMs / 60000);
-  if (diffMin < 1) return 'just now';
-  if (diffMin < 60) return `${diffMin} min ago`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
-  const diffDays = Math.floor(diffHr / 24);
-  return `${diffDays}d ago`;
+import { Skeleton } from '@/components/ui/skeleton';
+
+/*Safe time formatter*/
+
+function formatRelativeTime(dateString?: string): string {
+  if (!dateString) return 'unknown';
+
+  const date = new Date(dateString);
+
+  if (isNaN(date.getTime())) return 'unknown';
+
+  const diff = Date.now() - date.getTime();
+
+  const minutes = Math.floor(diff / 60000);
+
+  if (minutes < 1) return 'just now';
+
+  if (minutes < 60) return `${minutes} min ago`;
+
+  const hours = Math.floor(minutes / 60);
+
+  if (hours < 24) return `${hours}h ago`;
+
+  const days = Math.floor(hours / 24);
+
+  return `${days}d ago`;
 }
+
+/* Optimistic update type */
+
+interface OptimisticUpdate {
+  id: string;
+
+  originalData: MessageCardData;
+}
+
+/* Component */
 
 export default function HubPage() {
   const router = useRouter();
+
   const searchParams = useSearchParams();
+
+  /* State */
+
   const [searchQuery, setSearchQuery] = useState('');
+
   const [isSearchFocused, setIsSearchFocused] = useState(false);
+
   const [activeTab, setActiveTab] = useState(
     searchParams.get('tab') || 'tasks',
   );
-  const [dismissedCardIds, setDismissedCardIds] = useState<Set<string>>(
-    new Set(),
-  );
-  const [dismissedSuggestionIds, setDismissedSuggestionIds] = useState<
-    Set<string>
-  >(new Set());
 
-  // Fetch user data
+  /* Persist dismissed tasks */
+
+  const [dismissedCardIds, setDismissedCardIds] = useState<Set<string>>(() => {
+    if (typeof window === 'undefined') return new Set();
+
+    const stored = localStorage.getItem('aira-dismissed');
+
+    return new Set(stored ? JSON.parse(stored) : []);
+  });
+
+  /* Optimistic state */
+
+  const [optimisticUpdates, setOptimisticUpdates] = useState<
+    OptimisticUpdate[]
+  >([]);
+
+  /* Cleanup stale optimistic state */
+
+  useEffect(() => {
+    if (optimisticUpdates.length === 0) return;
+
+    const timeout = setTimeout(() => {
+      setOptimisticUpdates([]);
+    }, 8000);
+
+    return () => clearTimeout(timeout);
+  }, [optimisticUpdates]);
+
+  /* Fetch user */
+
   const { data: user } = useUser();
 
-  // Fetch apex tasks
+  /* Fetch tasks */
+
   const { data: apexTasks, isLoading: isLoadingTasks } = useApexTasks();
 
-  // Fetch suggestions
-  const { data: suggestions, isLoading: isLoadingSuggestions } =
-    useSuggestions();
+  /* Fetch suggestions */
 
-  // Submit task mutation
+  const { data: suggestions } = useSuggestions();
+
+  /* Mutation */
+
   const { mutate: submitTask } = useSubmitApexTask();
 
-  // Delete suggestion mutation
-  const { mutate: deleteSuggestion } = useDeleteSuggestion();
+  /* Transform tasks safely */
 
-  // Transform API tasks to CardData format (matching mobile app)
   const cards: CardData[] = useMemo(() => {
-    if (!apexTasks) return [];
+    if (!Array.isArray(apexTasks)) return [];
 
-    return apexTasks.map(
-      (task): MessageCardData => ({
-        id: task.task_id,
-        type: 'message',
-        title: task.task_description,
-        subtitle: task.task_message,
-        category: task.task_category.toLowerCase(),
-        timestamp: formatRelativeTime(task.last_updated_at),
-        recipient: task.whatsapp_chat_id || 'Unknown',
-        platform: 'whatsapp',
-      }),
-    );
+    return apexTasks
+      .filter(t => t?.task_id)
+      .map(
+        (task): MessageCardData => ({
+          id: task.task_id,
+          type: 'message',
+          title: task.task_description || 'Untitled task',
+          subtitle: task.task_message || '',
+          category:
+            typeof task.task_category === 'string'
+              ? task.task_category.toLowerCase()
+              : 'general',
+          timestamp: formatRelativeTime(task.last_updated_at),
+          recipient: task.whatsapp_chat_id || 'Unknown',
+          platform: 'whatsapp',
+        }),
+      );
   }, [apexTasks]);
 
-  // Filter cards based on search and dismissed state
+  /* Send message handler */
+
+  const handleSendMessage = useCallback(
+    (taskId: string, message: string, attachments: any[]) => {
+      const task = cards.find(c => c.id === taskId) as
+        | MessageCardData
+        | undefined;
+
+      if (!task) return;
+
+      /* optimistic */
+
+      setOptimisticUpdates(prev => [
+        ...prev,
+        {
+          id: taskId,
+          originalData: task,
+        },
+      ]);
+
+      /* persist dismiss */
+
+      setDismissedCardIds(prev => {
+        const next = new Set(prev).add(taskId);
+
+        localStorage.setItem('aira-dismissed', JSON.stringify([...next]));
+
+        return next;
+      });
+
+      toast.loading('Sending message...');
+
+      submitTask(
+        {
+          taskId,
+          message,
+          image: attachments?.find(a => a?.type === 'image')?.file,
+          audio: attachments?.find(a => a?.type === 'audio')?.file,
+        },
+        {
+          onSuccess: () => {
+            toast.success('Sent. AiRA will handle it.');
+
+            setOptimisticUpdates(prev => prev.filter(u => u.id !== taskId));
+          },
+
+          onError: () => {
+            toast.error('Message failed. Please retry.');
+          },
+        },
+      );
+    },
+    [cards, submitTask],
+  );
+
+  /* Filter cards */
+
   const filteredCards = useMemo(() => {
     return cards.filter(card => {
-      // Filter out dismissed cards
-      if (dismissedCardIds.has(card.id)) {
-        return false;
-      }
+      if (dismissedCardIds.has(card.id)) return false;
 
-      // Search filter
       if (searchQuery) {
-        const query = searchQuery.toLowerCase();
+        const q = searchQuery.toLowerCase();
+
         return (
-          card.title.toLowerCase().includes(query) ||
-          (card.subtitle?.toLowerCase().includes(query) ?? false)
+          card.title.toLowerCase().includes(q) ||
+          card.subtitle?.toLowerCase().includes(q)
         );
       }
 
       return true;
     });
-  }, [cards, searchQuery, dismissedCardIds]);
+  }, [cards, dismissedCardIds, searchQuery]);
 
-  // Filter suggestions based on dismissed state
-  const filteredSuggestions = useMemo(() => {
-    if (!suggestions) return [];
-    return suggestions.filter(
-      suggestion => !dismissedSuggestionIds.has(suggestion._id),
-    );
-  }, [suggestions, dismissedSuggestionIds]);
+  /* Username safe */
 
-  // Handle sending message
-  const handleSendMessage = useCallback(
-    (
-      taskId: string,
-      message: string,
-      attachments: Array<
-        | { id: string; type: 'image'; file: File; preview: string }
-        | {
-            id: string;
-            type: 'audio';
-            file: File;
-            url: string;
-            duration: number;
-          }
-      >,
-    ) => {
-      // Find image and audio attachments
-      const imageAttachment = attachments.find(a => a.type === 'image') as
-        | { id: string; type: 'image'; file: File; preview: string }
-        | undefined;
-      const audioAttachment = attachments.find(a => a.type === 'audio') as
-        | {
-            id: string;
-            type: 'audio';
-            file: File;
-            url: string;
-            duration: number;
-          }
-        | undefined;
+  const userName = user?.f_n || user?.e?.split('@')[0] || 'there';
 
-      submitTask(
-        {
-          taskId,
-          message: message || undefined,
-          image: imageAttachment?.file,
-          audio: audioAttachment?.file,
-        },
-        {
-          onSuccess: () => {
-            console.log('Task submitted:', taskId);
-          },
-          onError: error => {
-            console.error('Failed to submit task:', error);
-          },
-        },
-      );
-    },
-    [submitTask],
-  );
-
-  // Handle tab change — persist in URL so it survives navigation
-  const handleTabChange = useCallback(
-    (tabId: string) => {
-      setActiveTab(tabId);
-      const params = new URLSearchParams(searchParams.toString());
-      if (tabId === 'tasks') {
-        params.delete('tab');
-      } else {
-        params.set('tab', tabId);
-      }
-      const query = params.toString();
-      router.replace(query ? `?${query}` : '/', { scroll: false });
-    },
-    [searchParams, router],
-  );
-
-  // Handle card dismiss (swipe)
-  const handleDismiss = useCallback((cardId: string, _direction: number) => {
-    setDismissedCardIds(prev => new Set(prev).add(cardId));
-  }, []);
-
-  // Handle suggestion dismiss (left swipe or button)
-  const handleSuggestionDismiss = useCallback(
-    (suggestionId: string) => {
-      setDismissedSuggestionIds(prev => new Set(prev).add(suggestionId));
-      deleteSuggestion(suggestionId, {
-        onError: error => {
-          console.error('Failed to delete suggestion:', error);
-        },
-      });
-    },
-    [deleteSuggestion],
-  );
-
-  // Handle send-to-back (right swipe) — move to end of local order
-  const [reorderedSuggestionIds, setReorderedSuggestionIds] = useState<
-    string[]
-  >([]);
-
-  const orderedSuggestions = useMemo(() => {
-    const filtered = filteredSuggestions;
-    if (reorderedSuggestionIds.length === 0) return filtered;
-    const backSet = new Set(reorderedSuggestionIds);
-    const front = filtered.filter(s => !backSet.has(s._id));
-    const back = reorderedSuggestionIds
-      .map(id => filtered.find(s => s._id === id))
-      .filter(Boolean) as typeof filtered;
-    return [...front, ...back];
-  }, [filteredSuggestions, reorderedSuggestionIds]);
-
-  const handleSuggestionSendToBack = useCallback((suggestionId: string) => {
-    setReorderedSuggestionIds(prev => [
-      ...prev.filter(id => id !== suggestionId),
-      suggestionId,
-    ]);
-  }, []);
-
-  const pendingCount =
-    activeTab === 'tasks' ? filteredCards.length : orderedSuggestions.length;
-
-  // Handle create rule from suggestion
-  const handleCreateRule = useCallback(
-    (suggestionId: string) => {
-      const suggestion = suggestions?.find(
-        (s: Suggestion) => s._id === suggestionId,
-      );
-      if (suggestion) {
-        const params = new URLSearchParams({
-          suggestion: suggestion.display_rule,
-          chatIds: suggestion.chats.map(c => c.w_id).join(','),
-          suggestion_id: suggestion._id,
-        });
-        router.push(`${ROUTES.RULES_NEW}?${params.toString()}`);
-      }
-    },
-    [suggestions, router],
-  );
-
-  // Get user's first name or fallback to 'there'
-  const userName = user?.f_n || 'there';
+  /* UI */
 
   return (
     <ScreenLayout maxWidth="xl" className="py-6">
@@ -251,7 +234,6 @@ export default function HubPage() {
         animate={{ opacity: 1 }}
         className="space-y-6"
       >
-        {/* Header */}
         <HubHeader
           userName={userName}
           searchQuery={searchQuery}
@@ -261,56 +243,50 @@ export default function HubPage() {
           onSearchBlur={() => setIsSearchFocused(false)}
         />
 
-        {/* Section header */}
-        <div className="flex items-baseline justify-between">
-          <h2 className="text-lg font-semibold text-foreground">
-            {activeTab === 'tasks' ? 'Pending Tasks' : 'Suggestions'}
-          </h2>
-          <span className="text-sm text-muted-foreground">
-            {pendingCount} {activeTab === 'tasks' ? 'workflow' : 'suggestion'}
-            {pendingCount !== 1 ? 's' : ''}
-          </span>
-        </div>
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="rounded-xl border bg-card px-4 py-3 flex items-center gap-3"
+        >
+          <div className="relative">
+            <div className="h-3 w-3 rounded-full bg-green-500" />
+            <div className="absolute inset-0 h-3 w-3 rounded-full bg-green-500 animate-ping opacity-50" />
+          </div>
 
-        {/* Category Tabs */}
+          <div>
+            <div className="text-sm font-medium">AiRA is active</div>
+            <div className="text-xs text-muted-foreground">
+              Monitoring and assisting you quietly
+            </div>
+          </div>
+        </motion.div>
+
         <CategoryTabs
           activeCategory={activeTab}
-          onCategoryChange={handleTabChange}
+          onCategoryChange={setActiveTab}
         />
 
-        {/* Loading State */}
-        {activeTab === 'tasks' && isLoadingTasks && (
-          <div className="space-y-4">
-            {[1, 2, 3].map(i => (
-              <Skeleton key={i} className="h-80 w-full rounded-xl" />
-            ))}
-          </div>
+        {filteredCards.length === 0 && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            className="rounded-xl border bg-card p-10 text-center"
+          >
+            <div className="text-3xl mb-3">✨</div>
+
+            <h3 className="font-semibold mb-2">You're all caught up</h3>
+
+            <p className="text-sm text-muted-foreground">
+              AiRA will notify you when something needs your attention
+            </p>
+          </motion.div>
         )}
 
-        {activeTab === 'suggestions' && isLoadingSuggestions && (
-          <div className="space-y-4">
-            {[1, 2, 3].map(i => (
-              <Skeleton key={i} className="h-80 w-full rounded-xl" />
-            ))}
-          </div>
-        )}
-
-        {/* Tasks Card Stack */}
-        {activeTab === 'tasks' && !isLoadingTasks && (
+        {filteredCards.length > 0 && (
           <CardStack
             cards={filteredCards}
             onSendMessage={handleSendMessage}
-            onDismiss={handleDismiss}
-          />
-        )}
-
-        {/* Suggestions Stack */}
-        {activeTab === 'suggestions' && !isLoadingSuggestions && (
-          <SuggestionStack
-            suggestions={orderedSuggestions}
-            onCreateRule={handleCreateRule}
-            onDismiss={handleSuggestionDismiss}
-            onSendToBack={handleSuggestionSendToBack}
+            onDismiss={id => setDismissedCardIds(prev => new Set(prev).add(id))}
           />
         )}
       </motion.div>

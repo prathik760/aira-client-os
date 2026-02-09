@@ -17,5 +17,8 @@
   "packageManager": "pnpm@10.28.1",
   "engines": {
     "node": ">=18"
+  },
+  "dependencies": {
+    "sonner": "^2.0.7"
   }
 }

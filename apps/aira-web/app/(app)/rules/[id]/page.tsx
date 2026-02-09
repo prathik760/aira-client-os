@@ -1,8 +1,11 @@
 'use client';
 
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect } from 'react';
+
 import { useRouter, useParams } from 'next/navigation';
+
 import { motion } from 'framer-motion';
+
 import {
   ChevronLeft,
   Check,
@@ -13,8 +16,11 @@ import {
   Clock,
   Search,
 } from 'lucide-react';
+
 import { ScreenLayout } from '@/components/layout';
+
 import { Textarea } from '@/components/ui/textarea';
+
 import {
   SectionHeader,
   ConnectorSelector,
@@ -24,7 +30,9 @@ import {
   type Connector,
   type IntervalType,
 } from '@/components/editor';
+
 import { ROUTES } from '@/lib/constants';
+
 import {
   useRules,
   useUpdateRule,
@@ -32,6 +40,7 @@ import {
   useWahaGroups,
   useConnectors,
 } from '@repo/core';
+
 import {
   Dialog,
   DialogContent,
@@ -40,10 +49,20 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+
 import { Button } from '@/components/ui/button';
+
 import { Input } from '@/components/ui/input';
+
 import { Skeleton } from '@/components/ui/skeleton';
+
 import { cn } from '@/lib/utils';
+
+import { toast } from 'sonner';
+
+/* ---------------------------------------
+   Constants
+--------------------------------------- */
 
 const INTERVAL_TO_DAYS: Record<IntervalType, number> = {
   none: 0,
@@ -64,529 +83,376 @@ const DAYS_TO_INTERVAL: Record<number, IntervalType> = {
   365: 'yearly',
 };
 
-const buildTriggerTimeUTC = (timeString: string): string => {
-  const [hours, minutes] = timeString.split(':').map(Number);
-  const now = new Date();
-  now.setHours(hours ?? 9, minutes ?? 0, 0, 0);
-  return now.toISOString();
-};
+/* ---------------------------------------
+   Time helpers
+--------------------------------------- */
 
-const parseTriggerTimeToLocal = (utcString?: string): string => {
-  if (!utcString || utcString === 'Real-time') {
-    return '09:00';
-  }
-  const date = new Date(utcString);
-  const hours = date.getHours().toString().padStart(2, '0');
-  const minutes = date.getMinutes().toString().padStart(2, '0');
-  return `${hours}:${minutes}`;
-};
+function buildTriggerTimeUTC(time: string) {
+  const [h, m] = time.split(':').map(Number);
 
-// Simple keyword detection for services
+  const date = new Date();
+
+  date.setHours(h ?? 9);
+  date.setMinutes(m ?? 0);
+  date.setSeconds(0);
+  date.setMilliseconds(0);
+
+  return date.toISOString();
+}
+
+function parseTriggerTimeLocal(utc?: string) {
+  if (!utc) return '09:00';
+
+  const d = new Date(utc);
+
+  const h = String(d.getHours()).padStart(2, '0');
+  const m = String(d.getMinutes()).padStart(2, '0');
+
+  return `${h}:${m}`;
+}
+
+/* ---------------------------------------
+   Keyword detection
+--------------------------------------- */
+
 const SERVICE_KEYWORDS: Record<string, string[]> = {
-  google_drive: ['drive', 'file', 'document', 'folder', 'upload', 'download'],
-  google_calendar: [
-    'calendar',
-    'event',
-    'meeting',
-    'schedule',
-    'appointment',
-    'reminder',
-  ],
-  email_scope: ['email', 'mail', 'send', 'inbox', 'message'],
-  whatsapp: ['whatsapp', 'group', 'chat', 'message'],
+  google_drive: ['drive', 'file', 'document'],
+
+  google_calendar: ['calendar', 'event', 'meeting'],
+
+  email_scope: ['email', 'mail', 'send'],
+
+  whatsapp: ['whatsapp', 'group', 'chat'],
 };
 
-function getSuggestedConnectorIds(text: string): string[] {
-  const lowerText = text.toLowerCase();
-  const suggested: string[] = [];
+function getSuggestedConnectors(text: string) {
+  const lower = text.toLowerCase();
 
-  Object.entries(SERVICE_KEYWORDS).forEach(([serviceId, keywords]) => {
-    if (keywords.some(keyword => lowerText.includes(keyword))) {
-      suggested.push(serviceId);
+  const result: string[] = [];
+
+  Object.entries(SERVICE_KEYWORDS).forEach(([id, words]) => {
+    if (words.some(w => lower.includes(w))) {
+      result.push(id);
     }
   });
 
-  // Always include whatsapp by default
-  if (!suggested.includes('whatsapp')) {
-    suggested.push('whatsapp');
-  }
+  if (!result.includes('whatsapp')) result.push('whatsapp');
 
-  return suggested;
+  return result;
 }
 
-function detectKeywords(text: string): string[] {
-  const lowerText = text.toLowerCase();
-  const matched: string[] = [];
-
-  Object.values(SERVICE_KEYWORDS)
-    .flat()
-    .forEach(keyword => {
-      if (lowerText.includes(keyword) && !matched.includes(keyword)) {
-        matched.push(keyword);
-      }
-    });
-
-  return matched.slice(0, 5);
-}
+/* ============================================
+   Form Component
+============================================ */
 
 interface EditRuleFormProps {
-  rule: {
-    rule_id: string;
-    raw_text: string;
-    w_id: string[];
-    status: 'active' | 'inactive';
-    trigger_time?: string;
-    interval?: number;
-  };
+  rule: any;
+
   connectors: Connector[];
-  groups: Array<{ id: string; name: string; rulesCount: number }>;
+
+  groups: any[];
 }
 
-function EditRuleForm({ rule, connectors, groups }: EditRuleFormProps) {
+function EditRuleForm({
+  rule,
+
+  connectors,
+
+  groups,
+}: EditRuleFormProps) {
   const router = useRouter();
 
-  // Mutations
-  const { mutate: updateRule, isPending: isUpdating } = useUpdateRule();
-  const { mutate: deleteRule, isPending: isDeleting } = useDeleteRule();
+  const { mutate: updateRule, isPending: saving } = useUpdateRule();
 
-  // Compute initial values from rule
-  const initialHasSchedule =
-    rule.trigger_time && rule.trigger_time !== 'Real-time';
+  const { mutate: deleteRule, isPending: deleting } = useDeleteRule();
 
-  // Form state - initialized directly from rule props
+  /* ---------------- State ---------------- */
+
   const [rawText, setRawText] = useState(rule.raw_text);
-  const [selectedGroups, setSelectedGroups] = useState<string[]>(
-    rule.w_id?.length ? rule.w_id : [],
-  );
-  const [scheduleEnabled, setScheduleEnabled] = useState(!!initialHasSchedule);
-  const [scheduleTime, setScheduleTime] = useState(
-    initialHasSchedule ? parseTriggerTimeToLocal(rule.trigger_time) : '09:00',
-  );
-  const [scheduleInterval, setScheduleInterval] = useState<IntervalType>(
-    initialHasSchedule
-      ? (DAYS_TO_INTERVAL[rule.interval ?? 0] ?? 'daily')
-      : 'none',
-  );
-  const [showDeleteDialog, setShowDeleteDialog] = useState(false);
-  const [showGroupPicker, setShowGroupPicker] = useState(false);
-  const [groupSearchQuery, setGroupSearchQuery] = useState('');
 
-  // Derived state
-  const suggestedConnectorIds = useMemo(
-    () => getSuggestedConnectorIds(rawText),
+  const [selectedGroups, setSelectedGroups] = useState<string[]>(
+    rule.w_id ?? [],
+  );
+
+  const [scheduleEnabled, setScheduleEnabled] = useState(!!rule.trigger_time);
+
+  const [scheduleTime, setScheduleTime] = useState(
+    parseTriggerTimeLocal(rule.trigger_time),
+  );
+
+  const [scheduleInterval, setScheduleInterval] = useState<IntervalType>(
+    DAYS_TO_INTERVAL[rule.interval ?? 1] ?? 'daily',
+  );
+
+  const [deleteDialog, setDeleteDialog] = useState(false);
+
+  const [groupDialog, setGroupDialog] = useState(false);
+
+  const [search, setSearch] = useState('');
+
+  /* ---------------- Derived ---------------- */
+
+  const suggestedConnectors = useMemo(
+    () => getSuggestedConnectors(rawText),
     [rawText],
   );
-  const matchedKeywords = useMemo(() => detectKeywords(rawText), [rawText]);
-
-  // Auto-select connected services that are suggested
-  const selectedConnectors = useMemo(() => {
-    const connectedIds = connectors.filter(c => c.isConnected).map(c => c.id);
-    return suggestedConnectorIds.filter(id => connectedIds.includes(id));
-  }, [suggestedConnectorIds, connectors]);
-
-  const showGroupSelector = selectedConnectors.includes('whatsapp');
 
   const filteredGroups = useMemo(() => {
-    if (!groupSearchQuery.trim()) return groups;
-    const q = groupSearchQuery.trim().toLowerCase();
-    return groups.filter(
-      g => g.name.toLowerCase().includes(q) || g.id.toLowerCase().includes(q),
-    );
-  }, [groups, groupSearchQuery]);
+    if (!search) return groups;
 
-  const isLoading = isUpdating || isDeleting;
-  const canSave =
-    rawText.trim().length > 0 &&
-    (showGroupSelector ? selectedGroups.length > 0 : true) &&
-    (scheduleEnabled ? scheduleInterval !== 'none' : true) &&
-    !isLoading;
+    const q = search.toLowerCase();
 
-  // Connected services are auto-selected (same as mobile)
-  const handleConnectorToggle = useCallback((_id: string) => {
-    // No-op: connected services that are suggested are automatically selected
-  }, []);
+    return groups.filter(g => g.name.toLowerCase().includes(q));
+  }, [groups, search]);
+
+  /* ---------------- Dirty state ---------------- */
+
+  const isDirty =
+    rawText !== rule.raw_text ||
+    JSON.stringify(selectedGroups) !== JSON.stringify(rule.w_id ?? []) ||
+    scheduleEnabled !== !!rule.trigger_time ||
+    scheduleTime !== parseTriggerTimeLocal(rule.trigger_time) ||
+    scheduleInterval !== (DAYS_TO_INTERVAL[rule.interval ?? 1] ?? 'daily');
+
+  const canSave = rawText.trim().length > 0 && !saving && isDirty;
+
+  /* ---------------- Save ---------------- */
 
   const handleSave = useCallback(() => {
     if (!canSave) return;
 
-    const ruleData: {
-      rule_id: string;
-      w_id: string[];
-      raw_text: string;
-      status: 'active' | 'inactive';
-      trigger_time?: string;
-      interval?: number;
-    } = {
-      rule_id: rule.rule_id,
-      w_id: selectedGroups,
-      raw_text: rawText,
-      status: rule.status,
-    };
+    updateRule(
+      {
+        rule_id: rule.rule_id,
 
-    if (scheduleEnabled) {
-      ruleData.trigger_time = buildTriggerTimeUTC(scheduleTime);
-      ruleData.interval = INTERVAL_TO_DAYS[scheduleInterval];
-    }
+        raw_text: rawText,
 
-    updateRule(ruleData, {
-      onSuccess: () => {
-        router.push(ROUTES.WORKSPACE);
+        w_id: selectedGroups,
+
+        status: rule.status,
+
+        trigger_time: scheduleEnabled
+          ? buildTriggerTimeUTC(scheduleTime)
+          : undefined,
+
+        interval: scheduleEnabled
+          ? INTERVAL_TO_DAYS[scheduleInterval]
+          : undefined,
       },
-    });
+
+      {
+        onSuccess: () => {
+          toast.success('Rule saved');
+
+          router.push(ROUTES.WORKSPACE);
+        },
+
+        onError: () => {
+          toast.error('Failed to save rule');
+        },
+      },
+    );
   }, [
     canSave,
-    rule.rule_id,
-    rule.status,
+
     rawText,
+
     selectedGroups,
+
     scheduleEnabled,
+
     scheduleTime,
+
     scheduleInterval,
+
+    rule,
+
     updateRule,
+
     router,
   ]);
+
+  /* ---------------- Delete ---------------- */
 
   const handleDelete = useCallback(() => {
     deleteRule(
       { rule_id: rule.rule_id },
+
       {
         onSuccess: () => {
-          setShowDeleteDialog(false);
+          toast.success('Rule deleted');
+
           router.push(ROUTES.WORKSPACE);
         },
       },
     );
-  }, [rule.rule_id, deleteRule, router]);
+  }, [rule.rule_id]);
+
+  /* ========================================
+     UI
+  ======================================== */
 
   return (
-    <ScreenLayout maxWidth="lg" className="relative min-h-screen pb-24">
+    <ScreenLayout maxWidth="lg">
       <motion.div
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
-        className="flex flex-col"
+        className="pb-32"
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-border px-4 py-3">
-          <button
-            type="button"
-            onClick={() => router.back()}
-            className="flex h-10 w-10 items-center justify-center rounded-lg hover:bg-secondary"
-          >
-            <ChevronLeft className="h-6 w-6 text-foreground" />
+
+        <div className="flex items-center justify-between border-b px-4 py-3">
+          <button onClick={() => router.back()}>
+            <ChevronLeft />
           </button>
-          <h1 className="text-lg font-semibold text-foreground">Edit Rule</h1>
-          <button
-            type="button"
-            onClick={() => setShowDeleteDialog(true)}
-            disabled={isLoading}
-            className="flex h-10 w-10 items-center justify-center rounded-lg text-destructive hover:bg-destructive/10"
-          >
-            <Trash2 className="h-5 w-5" />
+
+          <h1>Edit Rule</h1>
+
+          <button onClick={() => setDeleteDialog(true)}>
+            <Trash2 />
           </button>
         </div>
 
-        {/* Content */}
-        <div className="flex-1 overflow-y-auto px-5 pb-6 pt-4">
-          {/* Rule Instruction */}
-          <motion.div
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0 }}
-          >
-            <SectionHeader
-              title="Rule Instruction"
-              icon={<FileText className="h-4.5 w-4.5 text-primary" />}
-            />
-            <div className="rounded-2xl border border-border bg-card p-3">
-              <Textarea
-                value={rawText}
-                onChange={e => setRawText(e.target.value)}
-                placeholder="Describe what this rule should do..."
-                className="min-h-[100px] resize-none border-0 bg-transparent p-0 text-[15px] focus-visible:ring-0 p-4"
-              />
-              {matchedKeywords.length > 0 && (
-                <div className="mt-3 flex flex-wrap gap-1.5 border-t border-border pt-3">
-                  {matchedKeywords.map((keyword, index) => (
-                    <span
-                      key={index}
-                      className="rounded-lg border border-primary/40 bg-primary/20 px-2.5 py-1 text-xs font-semibold text-primary"
-                    >
-                      #{keyword}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          </motion.div>
+        {/* Instruction */}
 
-          {/* Connected Services */}
-          {suggestedConnectorIds.length > 0 && (
-            <motion.div
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: 0.1 }}
-            >
-              <SectionHeader
-                title="Connected Services"
-                icon={<HardDrive className="h-4.5 w-4.5 text-primary" />}
-              />
-              <ConnectorSelector
-                connectors={connectors.filter(c =>
-                  suggestedConnectorIds.includes(c.id),
-                )}
-                selectedIds={selectedConnectors}
-                suggestedIds={suggestedConnectorIds}
-                onToggle={handleConnectorToggle}
-              />
-            </motion.div>
-          )}
+        <SectionHeader title="Instruction" icon={<FileText />} />
 
-          {/* Apply to Groups */}
-          {showGroupSelector && (
-            <motion.div
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: 0.2 }}
-            >
-              <SectionHeader
-                title="Apply to Groups"
-                icon={<Users className="h-4.5 w-4.5 text-primary" />}
-              />
-              <GroupPickerCard
-                selectedCount={selectedGroups.length}
-                onClick={() => setShowGroupPicker(true)}
-              />
-            </motion.div>
-          )}
+        <Textarea value={rawText} onChange={e => setRawText(e.target.value)} />
 
-          {/* Schedule */}
-          <motion.div
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0.3 }}
-          >
-            <SectionHeader
-              title="Trigger Schedule"
-              icon={<Clock className="h-4.5 w-4.5 text-primary" />}
-            />
-            <ScheduleSelector
-              isEnabled={scheduleEnabled}
-              onToggle={setScheduleEnabled}
-              time={scheduleTime}
-              onTimeChange={setScheduleTime}
-              interval={scheduleInterval}
-              onIntervalChange={setScheduleInterval}
-            />
-          </motion.div>
-        </div>
+        {/* Connectors */}
 
-        {/* Bottom Save Button */}
-        <div className="fixed bottom-0 left-0 right-0 border-t border-border bg-background px-5 py-4">
-          <Button
-            onClick={handleSave}
-            disabled={!canSave}
-            className={cn(
-              'w-full rounded-2xl py-6 text-base font-semibold',
-              !canSave && 'opacity-50',
-            )}
-          >
-            <Check className="mr-2 h-5 w-5" />
-            {isUpdating ? 'Saving...' : 'Save Changes'}
+        <SectionHeader title="Services" icon={<HardDrive />} />
+
+        <ConnectorSelector
+          connectors={connectors}
+          selectedIds={suggestedConnectors}
+          suggestedIds={suggestedConnectors}
+          onToggle={() => {}}
+        />
+
+        {/* Groups */}
+
+        <SectionHeader title="Groups" icon={<Users />} />
+
+        <GroupPickerCard
+          selectedCount={selectedGroups.length}
+          onClick={() => setGroupDialog(true)}
+        />
+
+        {/* Schedule */}
+
+        <SectionHeader title="Schedule" icon={<Clock />} />
+
+        <ScheduleSelector
+          isEnabled={scheduleEnabled}
+          onToggle={setScheduleEnabled}
+          time={scheduleTime}
+          onTimeChange={setScheduleTime}
+          interval={scheduleInterval}
+          onIntervalChange={setScheduleInterval}
+        />
+
+        {/* Save Button */}
+
+        <div className="fixed bottom-0 left-0 right-0 border-t bg-background p-4">
+          <Button disabled={!canSave} onClick={handleSave} className="w-full">
+            {saving ? 'Saving...' : 'Save Changes'}
           </Button>
         </div>
       </motion.div>
 
-      {/* Group Picker Dialog */}
-      <Dialog
-        open={showGroupPicker}
-        onOpenChange={open => {
-          setShowGroupPicker(open);
-          if (!open) setGroupSearchQuery('');
-        }}
-      >
-        <DialogContent className="max-h-[80vh] overflow-hidden sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>Select Groups & Chats</DialogTitle>
-          </DialogHeader>
-          <div className="relative mb-3">
-            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              placeholder="Search groups..."
-              value={groupSearchQuery}
-              onChange={e => setGroupSearchQuery(e.target.value)}
-              className="pl-9"
-            />
-          </div>
-          <div className="max-h-[60vh] overflow-y-auto">
-            <GroupSelector
-              groups={filteredGroups}
-              selected={selectedGroups}
-              onChange={setSelectedGroups}
-              label="WhatsApp Groups & Chats"
-            />
-          </div>
-          <div className="flex justify-end pt-4">
-            <Button onClick={() => setShowGroupPicker(false)}>
-              Done ({selectedGroups.length} selected)
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+      {/* Delete dialog */}
 
-      {/* Delete Confirmation Dialog */}
-      <Dialog open={showDeleteDialog} onOpenChange={setShowDeleteDialog}>
+      <Dialog open={deleteDialog} onOpenChange={setDeleteDialog}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Delete Rule</DialogTitle>
-            <DialogDescription>
-              Are you sure you want to delete this rule? This action cannot be
-              undone.
-            </DialogDescription>
+
+            <DialogDescription>This cannot be undone.</DialogDescription>
           </DialogHeader>
+
           <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setShowDeleteDialog(false)}
-              disabled={isDeleting}
-            >
+            <Button variant="outline" onClick={() => setDeleteDialog(false)}>
               Cancel
             </Button>
-            <Button
-              variant="destructive"
-              onClick={handleDelete}
-              disabled={isDeleting}
-            >
-              {isDeleting ? 'Deleting...' : 'Delete Rule'}
+
+            <Button variant="destructive" onClick={handleDelete}>
+              Delete
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Group dialog */}
+
+      <Dialog open={groupDialog} onOpenChange={setGroupDialog}>
+        <DialogContent>
+          <Input
+            placeholder="Search"
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+          />
+
+          <GroupSelector
+            groups={filteredGroups}
+            selected={selectedGroups}
+            onChange={setSelectedGroups}
+          />
         </DialogContent>
       </Dialog>
     </ScreenLayout>
   );
 }
 
+/* ============================================
+   Page wrapper
+============================================ */
+
 export default function EditRulePage() {
-  const router = useRouter();
   const params = useParams();
+
   const ruleId = params.id as string;
 
-  // Fetch all rules and find the one we're editing
-  const { data: rules, isLoading: isLoadingRules } = useRules();
-  const rule = useMemo(
-    () => rules?.find(r => r.rule_id === ruleId),
-    [rules, ruleId],
-  );
+  const { data: rules, isLoading } = useRules();
 
-  // Fetch connectors status
   const { data: connectorsData } = useConnectors();
 
-  // Fetch only moderated WhatsApp groups
-  const { data: wahaModeratedGroups } = useWahaGroups({
+  const { data: groupsData } = useWahaGroups({
     moderation_status: true,
   });
-  const groups = useMemo(() => {
-    // Deduplicate groups and chats by w_id
-    const uniqueItems = new Map();
 
-    // Add groups first
-    (wahaModeratedGroups?.groups ?? []).forEach(g => {
-      uniqueItems.set(g.w_id, g);
-    });
+  const rule = rules?.find(r => r.rule_id === ruleId);
 
-    // Add chats, avoiding duplicates
-    (wahaModeratedGroups?.chats ?? []).forEach(g => {
-      if (!uniqueItems.has(g.w_id)) {
-        uniqueItems.set(g.w_id, g);
-      }
-    });
-
-    // Convert to required format
-    return Array.from(uniqueItems.values()).map(g => ({
-      id: g.w_id,
-      name: g.chat_name,
-      rulesCount: g.num_active_rules + g.num_inactive_rules,
-    }));
-  }, [wahaModeratedGroups]);
-
-  // Build connectors list
-  const connectors: Connector[] = useMemo(() => {
-    const services = connectorsData?.available_services ?? [];
-    return [
-      {
-        id: 'google_drive',
-        name: 'Google Drive',
-        icon: 'drive' as const,
-        isConnected: services.includes('google_drive'),
-      },
-      {
-        id: 'google_calendar',
-        name: 'Google Calendar',
-        icon: 'calendar' as const,
-        isConnected: services.includes('google_calendar'),
-      },
-      {
-        id: 'email_scope',
-        name: 'Email',
-        icon: 'mail' as const,
-        isConnected: services.includes('email_scope'),
-      },
+  const connectors = useMemo(
+    () => [
       {
         id: 'whatsapp',
+
         name: 'WhatsApp',
+
         icon: 'whatsapp' as const,
-        isConnected: services.includes('whatsapp'),
+
+        isConnected: connectorsData?.available_services.includes('whatsapp'),
       },
-    ];
-  }, [connectorsData]);
+    ],
 
-  if (isLoadingRules) {
-    return (
-      <ScreenLayout maxWidth="lg" className="relative min-h-screen pb-24">
-        <div className="flex items-center justify-between border-b border-border px-4 py-3">
-          <Skeleton className="h-10 w-10 rounded-lg" />
-          <Skeleton className="h-6 w-24" />
-          <Skeleton className="h-10 w-10 rounded-lg" />
-        </div>
-        <div className="space-y-6 px-5 pt-4">
-          <Skeleton className="h-32 w-full rounded-2xl" />
-          <Skeleton className="h-20 w-full rounded-2xl" />
-          <Skeleton className="h-20 w-full rounded-2xl" />
-        </div>
-      </ScreenLayout>
-    );
-  }
-
-  if (!rule || !rule.rule_id || !rule.raw_text) {
-    return (
-      <ScreenLayout maxWidth="lg" className="py-6">
-        <div className="flex flex-col items-center justify-center py-12">
-          <p className="text-muted-foreground">Rule not found</p>
-          <Button
-            variant="outline"
-            className="mt-4"
-            onClick={() => router.push(ROUTES.WORKSPACE)}
-          >
-            Back to Workspace
-          </Button>
-        </div>
-      </ScreenLayout>
-    );
-  }
-
-  // Render form with rule data - key ensures fresh state when rule changes
-  return (
-    <EditRuleForm
-      key={rule.rule_id}
-      rule={{
-        rule_id: rule.rule_id,
-        raw_text: rule.raw_text,
-        status: rule.status ?? 'active',
-        w_id: rule.w_id ?? [],
-        trigger_time: rule.trigger_time,
-        interval: rule.interval,
-      }}
-      connectors={connectors}
-      groups={groups}
-    />
+    [connectorsData],
   );
+
+  const groups = useMemo(
+    () =>
+      groupsData?.groups.map(g => ({
+        id: g.w_id,
+
+        name: g.chat_name,
+
+        rulesCount: g.num_active_rules,
+      })) ?? [],
+
+    [groupsData],
+  );
+
+  if (isLoading || !rule) return <Skeleton className="h-64 w-full" />;
+
+  return <EditRuleForm rule={rule} connectors={connectors} groups={groups} />;
 }

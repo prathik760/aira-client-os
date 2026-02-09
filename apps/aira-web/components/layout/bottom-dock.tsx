@@ -32,7 +32,7 @@ export function BottomDock({ className }: BottomDockProps) {
   return (
     <div
       className={cn(
-        'fixed bottom-10 left-0 right-0 z-50 flex items-center justify-center pb-4 md:pb-6',
+        'fixed -bottom-5 left-0 right-0 z-50 flex items-center justify-center pb-4 md:pb-6',
         className,
       )}
     >
@@ -61,6 +61,7 @@ export function BottomDock({ className }: BottomDockProps) {
                 )}
               >
                 <Icon className="h-5 w-5" />
+
                 <AnimatePresence>
                   {(isActive || isHovered) && (
                     <motion.span
